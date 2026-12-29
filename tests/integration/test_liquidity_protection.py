@@ -188,6 +188,49 @@ def set_liquidity_cash(payload: dict[str, Any], cash: str) -> None:
     )
 
 
+def next_cash_snapshot(previous: dict[str, Any], day: int) -> dict[str, Any]:
+    payload = deepcopy(previous)
+    payload["business_identity"] += f":day-{day}"
+    payload["case_id"] += f"-day-{day}"
+    cutoff = payload["knowledge_cutoff"] = f"2042-05-{day:02d}T16:00:00Z"
+    snapshot = payload["liquidity"]["position_snapshot"]
+    snapshot["snapshot_id"] += f"-day-{day}"
+    snapshot["cutoff_at"] = cutoff
+    refresh_current_position_evidence(snapshot, cutoff)
+    for terms in payload["liquidity"]["sale_terms"]:
+        terms.update(transferable_at=cutoff, evidence=deepcopy(snapshot["snapshot_evidence"]))
+    return payload
+
+
+def append_cash_fill(
+    payload: dict[str, Any], entry_id: str, quantity_delta: int, *, corrects: str | None = None
+) -> None:
+    """Trade at the fictional position's original unit cost of eight."""
+    snapshot = payload["liquidity"]["position_snapshot"]
+    account = snapshot["accounts"][0]
+    position = account["positions"][0]
+    cost = quantity_delta * 8
+    account["ledger_entries"].append(
+        {
+            "entry_id": entry_id,
+            "entry_type": "FILL",
+            "security_id": position["security_id"],
+            "quantity_delta": str(quantity_delta),
+            "cost_basis_delta": str(cost),
+            "cash_delta": str(-cost),
+            "occurred_at": snapshot["snapshot_evidence"]["business_effective_at"],
+            "evidence": deepcopy(snapshot["snapshot_evidence"]),
+            "corrects_entry_id": corrects,
+            "correction_reason": "Synthetic broker adjustment" if corrects else None,
+        }
+    )
+    for field in ("ledger_cash", "trading_cash", "transferable_cash"):
+        account["cash_state"][field] = str(Decimal(account["cash_state"][field]) - cost)
+    for field in ("total_quantity", "broker_sellable_quantity"):
+        position[field] = str(Decimal(position[field]) + quantity_delta)
+    position["reported_cost_basis"] = str(Decimal(position["reported_cost_basis"]) + cost)
+
+
 @pytest.mark.parametrize(
     ("cash", "disposition", "blocked", "shortfall", "deployable"),
     [

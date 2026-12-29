@@ -1,7 +1,13 @@
 from copy import deepcopy
 from decimal import Decimal
 
-from test_liquidity_protection import liquidity_payload, set_liquidity_cash
+import pytest
+from test_liquidity_protection import (
+    append_cash_fill,
+    liquidity_payload,
+    next_cash_snapshot,
+    set_liquidity_cash,
+)
 from test_portfolio_authorization import (
     next_portfolio_proposal,
     portfolio_case_payload,
@@ -153,6 +159,65 @@ def test_valuation_only_target_change_does_not_confirm_restoration(
     assert outcome.disposition == "REMEDIATION_REQUIRED"
     assert outcome.new_exposure_blocked is True
     assert outcome.deployable_purchase_cash == Decimal("0")
+
+
+@pytest.mark.parametrize("path", ["funding-pending", "released", "valuation-only"])
+def test_reversed_sale_cannot_release_cash_restoration_after_repricing(
+    migrated_settings: Settings, path: str
+) -> None:
+    initial = liquidity_payload(migrated_settings, "synthetic-sale-correction")
+    set_liquidity_cash(initial, "200")
+    first = run_frozen_decision_case(
+        migrated_settings, initial, clock=GovernanceClock(initial["knowledge_cutoff"])
+    )
+    assert first.report is not None and first.report.result.liquidity is not None
+    assert first.report.result.liquidity.remediation_shortfall == 190
+    assert first.report.result.liquidity.remediation_id == first.decision_event_id
+    stages = [(initial, first)]
+    if path != "valuation-only":
+        sale = next_cash_snapshot(initial, 18)
+        append_cash_fill(sale, "synthetic-restoring-sale", -25)
+        if path == "funding-pending":
+            sale["liquidity"]["sale_terms"][0]["evidence"]["validated_at"] = None
+        sold = run_frozen_decision_case(
+            migrated_settings, sale, clock=GovernanceClock(sale["knowledge_cutoff"])
+        )
+        assert sold.report is not None and sold.report.result.liquidity is not None
+        progress = sold.report.result.liquidity
+        assert progress.qualified_cash == 400 and progress.restoration_cash_confirmed
+        if path == "funding-pending":
+            assert progress.disposition == "EVIDENCE_FAILED"
+            assert progress.remediation_id == first.decision_event_id
+        else:
+            assert progress.disposition == "AVAILABLE" and progress.remediation_id is None
+        stages.append((sale, sold))
+
+    final = next_cash_snapshot(stages[-1][0], 19)
+    if path != "valuation-only":
+        append_cash_fill(final, "synthetic-reversal", 25, corrects="synthetic-restoring-sale")
+    account = final["liquidity"]["position_snapshot"]["accounts"][0]
+    account["account_equity"] = "500"
+    account["positions"][0]["market_price"] = "3"
+    assessed = run_frozen_decision_case(
+        migrated_settings, final, clock=GovernanceClock(final["knowledge_cutoff"])
+    )
+    assert assessed.report is not None and assessed.report.result.liquidity is not None
+    result = assessed.report.result.liquidity
+    assert result.position_snapshot.disposition == "RECONCILED"
+    assert result.qualified_cash == 200 and result.normal_cash_target == 195
+    assert result.remediation_shortfall == 0
+    assert result.disposition == "REMEDIATION_REQUIRED"
+    assert result.remediation_id == first.decision_event_id
+    assert not result.restoration_cash_confirmed
+    assert "RESTORATION_CONFIRMATION_REQUIRED" in result.reasons
+    assert result.new_exposure_blocked and result.deployable_purchase_cash == 0
+    for payload, saved in [*stages, (final, assessed)]:
+        replay = run_frozen_decision_case(
+            migrated_settings, payload, clock=GovernanceClock("2042-05-20T16:00:00Z")
+        )
+        assert replay.decision_event_id == saved.decision_event_id
+        assert replay.framework_run_id == saved.framework_run_id
+        assert replay.report == saved.report
 
 
 def test_authorized_scope_expansion_preserves_restoration_and_settled_payments(
