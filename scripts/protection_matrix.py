@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import NamedTuple
 from xml.etree import ElementTree
 
-FROZEN_INVENTORY_SHA256 = "0fa4972a8d4e430f481f7143faf932f1914e3113cbeedb212e9ae0e3cc7991e2"
+FROZEN_INVENTORY_SHA256 = "66753e02815b723cb9570b7305edcce4bb3743e2daf04713fbadd7911b42b008"
 
 GROUPS = {
     "account_scope": ["tests/integration/test_portfolio_authorization.py"],

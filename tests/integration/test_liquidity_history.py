@@ -242,8 +242,9 @@ def test_already_reversed_sale_is_not_fresh_evidence_when_purchase_fees_fall(
     assert result.new_exposure_blocked and not result.restoration_cash_confirmed
 
 
-def test_reversal_cannot_reuse_an_earlier_insufficient_sale(
-    migrated_settings: Settings,
+@pytest.mark.parametrize("reverse_first", [True, False])
+def test_reversing_either_contributing_sale_preserves_the_original_obligation(
+    migrated_settings: Settings, reverse_first: bool
 ) -> None:
     initial = liquidity_payload(migrated_settings, "synthetic-earlier-sale")
     set_liquidity_cash(initial, "200")
@@ -255,12 +256,22 @@ def test_reversal_cannot_reuse_an_earlier_insufficient_sale(
     append_cash_fill(sale, "synthetic-completion", -15)
     assert cash_result(migrated_settings, sale).disposition == "AVAILABLE"
     reversed_sale = next_cash_snapshot(sale, 20)
-    append_cash_fill(reversed_sale, "synthetic-reversal", 15, corrects="synthetic-completion")
-    account = reversed_sale["liquidity"]["position_snapshot"]["accounts"][0]
-    account["account_equity"] = "550"
+    if reverse_first:
+        append_cash_fill(reversed_sale, "synthetic-reversal", 10, corrects="synthetic-partial")
+        reopened = cash_result(migrated_settings, reversed_sale)
+        assert reopened.qualified_cash == 320 and reopened.normal_cash_target == 390
+        assert reopened.remediation_id == first.remediation_id
+        assert reopened.remediation_shortfall == 70
+        repriced = next_cash_snapshot(reversed_sale, 21)
+    else:
+        append_cash_fill(reversed_sale, "synthetic-reversal", 15, corrects="synthetic-completion")
+        repriced = reversed_sale
+    account = repriced["liquidity"]["position_snapshot"]["accounts"][0]
+    account["account_equity"] = "575" if reverse_first else "550"
     account["positions"][0]["market_price"] = "3"
-    result = cash_result(migrated_settings, reversed_sale)
-    assert result.qualified_cash == 280 and result.normal_cash_target == Decimal("214.50")
+    result = cash_result(migrated_settings, repriced)
+    assert result.qualified_cash == (320 if reverse_first else 280)
+    assert result.remediation_shortfall == 0
     assert result.disposition == "REMEDIATION_REQUIRED"
     assert result.remediation_id == first.remediation_id
     assert not result.restoration_cash_confirmed and result.deployable_purchase_cash == 0

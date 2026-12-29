@@ -290,31 +290,36 @@ class _Restoration:
 
     def recheck(self, snapshot: ReconciledPositionSnapshot) -> tuple[bool, bool]:
         """Return whether prior proof survives and whether net sale proceeds advanced."""
-        baseline = self.baseline
-        previous = effective_sales(baseline.position_snapshot.snapshot, after=self.triggered_at)
 
-        def sales_since_baseline(
-            facts: ReconciledPositionSnapshot,
-        ) -> dict[tuple[str, str], NetSale]:
+        def proceeds(facts: ReconciledPositionSnapshot) -> dict[tuple[str, str], NetSale]:
             return {
                 key: sale
                 for key, sale in effective_sales(facts, after=self.triggered_at).items()
                 if sale.proceeds > 0
-                and (key not in previous or sale.proceeds > previous[key].proceeds)
             }
 
-        current = sales_since_baseline(snapshot)
+        previous = proceeds(self.baseline.position_snapshot.snapshot)
+
+        def advanced(sales: dict[tuple[str, str], NetSale]) -> bool:
+            return any(
+                key not in previous or sale.proceeds > previous[key].proceeds
+                for key, sale in sales.items()
+            )
+
+        current = proceeds(snapshot)
         if not self.latest.restoration_cash_confirmed:
-            return False, bool(current)
-        credited = sales_since_baseline(self.latest.position_snapshot.snapshot)
+            return False, advanced(current)
+        # Every contributing sale must survive, including earlier partial progress.
+        # Only proceeds beyond the last shortfall can count as fresh progress.
+        credited = proceeds(self.latest.position_snapshot.snapshot)
         intact = all(
             key in current
             and current[key].quantity <= sale.quantity
             and current[key].proceeds >= sale.proceeds
             for key, sale in credited.items()
         )
-        prior_proof = bool(credited) or self.new_payment(self.latest.settled_coverage)
-        return intact and prior_proof, bool(current)
+        prior_proof = advanced(credited) or self.new_payment(self.latest.settled_coverage)
+        return intact and prior_proof, advanced(current)
 
 
 def _last_restoration(history: tuple[LiquidityOutcome, ...]) -> _Restoration | None:
