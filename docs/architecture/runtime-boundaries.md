@@ -215,8 +215,13 @@ confirmed cash restoration backed by a retained sale fill or a newly settled
 external obligation payment, as well as complete funding evidence.
 Discharge checks use the latest confirmed cash progress; an earlier insufficient
 partial fill cannot be reused to discharge the obligation after repricing.
-Confirmed target completion is retained independently while funding evidence
-is repaired. Rejected snapshots cannot broaden the authoritative protection scope.
+The host retains confirmed cash progress while funding evidence is repaired.
+It rechecks the credited fills even after discharge, applying broker corrections
+to the original fill in the same account. Only net sales with positive proceeds
+can support cash restoration. If a correction removes that support, the host
+reassesses the original obligation against the current target and any independent
+sales or settled payments. Replays still return the original reports.
+Rejected snapshots cannot broaden the authoritative protection scope.
 Unknown disposal terms preserve independently known cash deficits and valid
 settled payments. Account expansion retains same-owner, same-visibility
 protection history; omitting accounts with retained protection fails closed
