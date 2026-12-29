@@ -14,11 +14,11 @@ from stock_profiler.modules.portfolio.contracts import (
     StressCalculationPolicy,
     TwoThresholdBudget,
 )
+from stock_profiler.modules.portfolio.ledger_sales import effective_sales
 from stock_profiler.modules.position_management.contracts import (
-    AuthoritativeLedgerEntry,
     PositionReconciliationOutcome,
     PositionSnapshotCommand,
-    ledger_entry_evidence_is_visible,
+    ReconciledPositionSnapshot,
 )
 
 _DECIMAL_CONTEXT = Context(prec=34, rounding=ROUND_HALF_EVEN)
@@ -136,11 +136,7 @@ def assess_stress(
     )
     if obligation is not None and obligation.status == "SATISFIED":
         with localcontext(_DECIMAL_CONTEXT):
-            current_fills = _effective_sales(
-                snapshot.authoritative_ledger,
-                after=obligation.triggered_at,
-                cutoff_at=snapshot.cutoff_at,
-            )
+            current_fills = _effective_sales(snapshot, after=obligation.triggered_at)
             current_by_id = {(fill.account_id, fill.entry_id): fill for fill in current_fills}
             still_confirmed = (
                 position.disposition == "RECONCILED"
@@ -251,11 +247,7 @@ def assess_stress(
         elif loss > budget.target_ratio * equity:
             state = "BUFFER"
         if obligation is not None and loss <= obligation.target_stress_ratio * equity:
-            confirmed_reduction = _effective_sales(
-                snapshot.authoritative_ledger,
-                after=obligation.triggered_at,
-                cutoff_at=snapshot.cutoff_at,
-            )
+            confirmed_reduction = _effective_sales(snapshot, after=obligation.triggered_at)
             if confirmed_reduction and position.disposition == "RECONCILED":
                 obligation = obligation.model_copy(
                     update={
@@ -304,38 +296,14 @@ def assess_stress(
 
 
 def _effective_sales(
-    entries: tuple[AuthoritativeLedgerEntry, ...],
-    *,
-    after: datetime,
-    cutoff_at: datetime,
+    snapshot: ReconciledPositionSnapshot, *, after: datetime
 ) -> tuple[StressRestorationFill, ...]:
-    """Count a fill only after applying its visible additive correction lineage."""
-    indexed = {(entry.account_id, entry.entry_id): entry for entry in entries}
-    quantities: dict[tuple[str, str], Decimal] = {}
-    cash_deltas: dict[tuple[str, str], Decimal] = {}
-    for entry in entries:
-        if not ledger_entry_evidence_is_visible(entry, cutoff_at):
-            return ()
-        root = entry
-        visited: set[str] = set()
-        while root.corrects_entry_id is not None:
-            if root.entry_id in visited:
-                return ()
-            visited.add(root.entry_id)
-            target = indexed.get((root.account_id, root.corrects_entry_id))
-            if target is None:
-                return ()
-            root = target
-        key = (root.account_id, root.entry_id)
-        quantities[key] = quantities.get(key, Decimal(0)) + entry.quantity_delta
-        cash_deltas[key] = cash_deltas.get(key, Decimal(0)) + entry.cash_delta
     return tuple(
         StressRestorationFill(
-            account_id=key[0],
-            entry_id=key[1],
-            net_quantity=quantity,
-            net_cash_delta=cash_deltas[key],
+            account_id=account_id,
+            entry_id=entry_id,
+            net_quantity=sale.quantity,
+            net_cash_delta=sale.proceeds,
         )
-        for key, quantity in quantities.items()
-        if quantity < 0 and indexed[key].entry_type == "FILL" and indexed[key].occurred_at > after
+        for (account_id, entry_id), sale in effective_sales(snapshot, after=after).items()
     )

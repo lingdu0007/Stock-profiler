@@ -4,6 +4,7 @@ from decimal import Decimal
 import pytest
 from test_liquidity_protection import (
     append_cash_fill,
+    cash_result,
     liquidity_payload,
     next_cash_snapshot,
     set_liquidity_cash,
@@ -218,6 +219,143 @@ def test_reversed_sale_cannot_release_cash_restoration_after_repricing(
         assert replay.decision_event_id == saved.decision_event_id
         assert replay.framework_run_id == saved.framework_run_id
         assert replay.report == saved.report
+
+
+def test_already_reversed_sale_is_not_fresh_evidence_when_purchase_fees_fall(
+    migrated_settings: Settings,
+) -> None:
+    initial = liquidity_payload(migrated_settings, "synthetic-precorrected-sale")
+    set_liquidity_cash(initial, "200")
+    initial["liquidity"]["expected_purchase_fees"] = "5"
+    first = cash_result(migrated_settings, initial)
+    assert first.qualified_cash == 195 and first.remediation_id is not None
+    later = next_cash_snapshot(initial, 18)
+    append_cash_fill(later, "synthetic-original", -25)
+    append_cash_fill(later, "synthetic-reversal", 25, corrects="synthetic-original")
+    later["liquidity"]["expected_purchase_fees"] = "0"
+    account = later["liquidity"]["position_snapshot"]["accounts"][0]
+    account["account_equity"] = "500"
+    account["positions"][0]["market_price"] = "3"
+    result = cash_result(migrated_settings, later)
+    assert result.qualified_cash == 200 and result.remediation_shortfall == 0
+    assert result.remediation_id == first.remediation_id
+    assert result.new_exposure_blocked and not result.restoration_cash_confirmed
+
+
+def test_reversal_cannot_reuse_an_earlier_insufficient_sale(
+    migrated_settings: Settings,
+) -> None:
+    initial = liquidity_payload(migrated_settings, "synthetic-earlier-sale")
+    set_liquidity_cash(initial, "200")
+    first = cash_result(migrated_settings, initial)
+    partial = next_cash_snapshot(initial, 18)
+    append_cash_fill(partial, "synthetic-partial", -10)
+    assert cash_result(migrated_settings, partial).remediation_shortfall == 110
+    sale = next_cash_snapshot(partial, 19)
+    append_cash_fill(sale, "synthetic-completion", -15)
+    assert cash_result(migrated_settings, sale).disposition == "AVAILABLE"
+    reversed_sale = next_cash_snapshot(sale, 20)
+    append_cash_fill(reversed_sale, "synthetic-reversal", 15, corrects="synthetic-completion")
+    account = reversed_sale["liquidity"]["position_snapshot"]["accounts"][0]
+    account["account_equity"] = "550"
+    account["positions"][0]["market_price"] = "3"
+    result = cash_result(migrated_settings, reversed_sale)
+    assert result.qualified_cash == 280 and result.normal_cash_target == Decimal("214.50")
+    assert result.disposition == "REMEDIATION_REQUIRED"
+    assert result.remediation_id == first.remediation_id
+    assert not result.restoration_cash_confirmed and result.deployable_purchase_cash == 0
+
+
+@pytest.mark.parametrize("funding_pending", [True, False])
+def test_reconciled_reversal_with_missing_costs_retains_the_original_obligation(
+    migrated_settings: Settings, funding_pending: bool
+) -> None:
+    initial = liquidity_payload(migrated_settings, "synthetic-reversal-with-missing-costs")
+    set_liquidity_cash(initial, "200")
+    first = cash_result(migrated_settings, initial)
+    assert first.remediation_id is not None
+    sale = next_cash_snapshot(initial, 18)
+    append_cash_fill(sale, "synthetic-sale", -25)
+    if funding_pending:
+        sale["liquidity"]["sale_terms"][0]["evidence"]["validated_at"] = None
+    assert cash_result(migrated_settings, sale).restoration_cash_confirmed
+    failed = next_cash_snapshot(sale, 19)
+    append_cash_fill(failed, "synthetic-undo", 25, corrects="synthetic-sale")
+    failed["liquidity"]["cost_evidence"] = None
+    unavailable = cash_result(migrated_settings, failed)
+    assert unavailable.reasons == ("LIQUIDITY_COST_EVIDENCE_FAILED",)
+    assert unavailable.position_snapshot.disposition == "RECONCILED"
+    assert unavailable.remediation_id == first.remediation_id
+    assert not unavailable.restoration_cash_confirmed
+    assert unavailable.new_exposure_blocked and unavailable.qualified_cash is None
+    valid = next_cash_snapshot(failed, 20)
+    snapshot = valid["liquidity"]["position_snapshot"]
+    valid["liquidity"]["cost_evidence"] = snapshot["snapshot_evidence"]
+    assert cash_result(migrated_settings, valid).remediation_id == first.remediation_id
+
+
+@pytest.mark.parametrize("adjustment", ["unrelated-account", "extra-sale", "lost-proceeds"])
+def test_only_adverse_changes_to_the_credited_account_sale_reopen_a_discharge(
+    migrated_settings: Settings, adjustment: str
+) -> None:
+    initial = liquidity_payload(migrated_settings, "synthetic-account-sales", two_accounts=True)
+    set_liquidity_cash(initial, "200")
+    second = initial["liquidity"]["position_snapshot"]["accounts"][1]
+    second["positions"][0]["market_price"] = "8"
+    second["account_equity"] = "500"
+    second["cash_state"].update(
+        opening_ledger_cash="550", ledger_cash="100", trading_cash="100", transferable_cash="100"
+    )
+    first = cash_result(migrated_settings, initial)
+    assert first.remediation_id is not None
+    sale = next_cash_snapshot(initial, 18)
+    # The same broker reference identifies an unrelated purchase in the second account.
+    reference = second["ledger_entries"][0]["entry_id"]
+    append_cash_fill(sale, reference, -40)
+    assert cash_result(migrated_settings, sale).disposition == "AVAILABLE"
+    intervening = next_cash_snapshot(sale, 19)
+    assert cash_result(migrated_settings, intervening).disposition == "AVAILABLE"
+
+    revised = next_cash_snapshot(intervening, 20)
+    snapshot = revised["liquidity"]["position_snapshot"]
+    if adjustment == "extra-sale":
+        append_cash_fill(revised, "synthetic-increased-sale", -1, corrects=reference)
+    else:
+        account = snapshot["accounts"][1 if adjustment == "unrelated-account" else 0]
+        account["ledger_entries"].append(
+            {
+                "entry_id": "synthetic-fee-correction",
+                "entry_type": "FEE",
+                "security_id": "XQZ-4017",
+                "quantity_delta": "0",
+                "cost_basis_delta": "0",
+                "cash_delta": "-1",
+                "occurred_at": "2042-05-20T15:00:00Z",
+                "corrects_entry_id": reference,
+                "correction_reason": "Synthetic settlement fee",
+                "evidence": deepcopy(snapshot["snapshot_evidence"]),
+            }
+        )
+        for field in ("ledger_cash", "trading_cash", "transferable_cash"):
+            account["cash_state"][field] = str(Decimal(account["cash_state"][field]) - 1)
+    for account in snapshot["accounts"]:
+        position = account["positions"][0]
+        position["market_price"] = "12"
+        account["account_equity"] = str(
+            Decimal(account["cash_state"]["ledger_cash"]) + Decimal(position["total_quantity"]) * 12
+        )
+    result = cash_result(migrated_settings, revised)
+    assert result.position_snapshot.disposition == "RECONCILED"
+    assert result.hard_cash_floor is not None and result.normal_cash_target is not None
+    assert result.qualified_cash is not None
+    assert result.hard_cash_floor < result.qualified_cash < result.normal_cash_target
+    assert result.new_exposure_blocked
+    if adjustment == "lost-proceeds":
+        assert result.disposition == "REMEDIATION_REQUIRED"
+        assert result.remediation_id == first.remediation_id
+    else:
+        assert result.disposition == "ZERO_DEPLOYABLE_CASH"
+        assert result.remediation_id is None
 
 
 def test_authorized_scope_expansion_preserves_restoration_and_settled_payments(

@@ -17,14 +17,17 @@ from pathlib import Path
 from typing import NamedTuple
 from xml.etree import ElementTree
 
-FROZEN_INVENTORY_SHA256 = "467db1978747187839156f9daa2951572c4442123f53bbec80d1ce9688ca15ae"
+FROZEN_INVENTORY_SHA256 = "0fa4972a8d4e430f481f7143faf932f1914e3113cbeedb212e9ae0e3cc7991e2"
 
 GROUPS = {
     "account_scope": ["tests/integration/test_portfolio_authorization.py"],
     "position_facts": ["tests/integration/test_position_state_reconciliation.py"],
     "concentration": ["tests/integration/test_issuer_concentration.py"],
     "stress": ["tests/integration/test_portfolio_stress.py"],
-    "liquidity": ["tests/integration/test_liquidity_protection.py"],
+    "liquidity": [
+        "tests/integration/test_liquidity_protection.py",
+        "tests/integration/test_liquidity_history.py",
+    ],
     "drawdown": ["tests/integration/test_drawdown_protection.py"],
     "execution": ["tests/integration/test_execution_plans.py"],
     "monitoring": ["tests/integration/test_monitoring_workspace.py"],

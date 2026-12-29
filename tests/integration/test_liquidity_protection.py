@@ -22,6 +22,7 @@ from test_scoped_qualification import GovernanceClock
 from stock_profiler.bootstrap.decision_cases import get_formal_report, run_frozen_decision_case
 from stock_profiler.bootstrap.settings import Settings
 from stock_profiler.modules.delivery.access import AccessPrincipal
+from stock_profiler.modules.portfolio.liquidity import LiquidityOutcome
 
 
 def liquidity_payload(
@@ -229,6 +230,100 @@ def append_cash_fill(
     for field in ("total_quantity", "broker_sellable_quantity"):
         position[field] = str(Decimal(position[field]) + quantity_delta)
     position["reported_cost_basis"] = str(Decimal(position["reported_cost_basis"]) + cost)
+
+
+def cash_result(settings: Settings, payload: dict[str, Any]) -> LiquidityOutcome:
+    execution = run_frozen_decision_case(
+        settings, payload, clock=GovernanceClock(payload["knowledge_cutoff"])
+    )
+    assert execution.report is not None and execution.report.result.liquidity is not None
+    return execution.report.result.liquidity
+
+
+def settle_dated_payment(payload: dict[str, Any], obligation: dict[str, Any]) -> None:
+    command = payload["liquidity"]
+    command["settled_coverage"] = [
+        {
+            "receipt_id": "synthetic-dated-payment",
+            "kind": "EXTERNAL_SETTLED_PAYMENT",
+            "obligation_id": obligation["obligation_id"],
+            "amount": obligation["amount"],
+            "evidence": deepcopy(command["position_snapshot"]["snapshot_evidence"]),
+        }
+    ]
+
+
+@pytest.mark.parametrize("reversed_shares", [1, 2])
+def test_partial_reversal_rechecks_cash_even_when_a_dated_payment_was_settled(
+    migrated_settings: Settings, reversed_shares: int
+) -> None:
+    obligations = portfolio_proposal()["cash_obligations"]
+    obligations[0]["amount"] = "10"
+    initial = liquidity_payload(migrated_settings, "synthetic-partial", obligations=obligations)
+    set_liquidity_cash(initial, "200")
+    first = cash_result(migrated_settings, initial)
+    assert first.remediation_id is not None
+    sale = next_cash_snapshot(initial, 18)
+    append_cash_fill(sale, "synthetic-sale", -25)
+    settle_dated_payment(sale, obligations[0])
+    assert cash_result(migrated_settings, sale).disposition == "AVAILABLE"
+
+    correction = next_cash_snapshot(sale, 19)
+    correction["liquidity"]["settled_coverage"] = []
+    append_cash_fill(
+        correction, "synthetic-partial-reversal", reversed_shares, corrects="synthetic-sale"
+    )
+    result = cash_result(migrated_settings, correction)
+    assert result.position_snapshot.disposition == "RECONCILED"
+    assert result.six_month_obligations == 0 and len(result.settled_coverage) == 1
+    assert result.normal_cash_target == 390
+    if reversed_shares == 1:
+        assert result.qualified_cash == 392 and result.disposition == "AVAILABLE"
+        assert result.remediation_id is None and result.deployable_purchase_cash == 2
+    else:
+        assert result.qualified_cash == 384 and result.disposition == "REMEDIATION_REQUIRED"
+        assert result.remediation_id == first.remediation_id and result.remediation_shortfall == 6
+        assert result.new_exposure_blocked and result.deployable_purchase_cash == 0
+    assert cash_result(migrated_settings, correction) == result
+
+
+@pytest.mark.parametrize("proof", ["replacement-sale", "settled-payment", "corrected-reversal"])
+def test_cash_restoration_can_rely_on_independent_evidence_after_a_reversal(
+    migrated_settings: Settings, proof: str
+) -> None:
+    obligations = portfolio_proposal()["cash_obligations"]
+    obligations[0]["amount"] = "10"
+    initial = liquidity_payload(migrated_settings, "synthetic-replacement", obligations=obligations)
+    set_liquidity_cash(initial, "200")
+    first = cash_result(migrated_settings, initial)
+    assert first.remediation_id is not None
+    sale = next_cash_snapshot(initial, 18)
+    append_cash_fill(sale, "synthetic-original", -25)
+    assert cash_result(migrated_settings, sale).disposition == "AVAILABLE"
+
+    final = next_cash_snapshot(sale, 19)
+    append_cash_fill(final, "synthetic-reversal", 25, corrects="synthetic-original")
+    if proof == "replacement-sale":
+        append_cash_fill(final, "synthetic-replacement", -25)
+    elif proof == "settled-payment":
+        settle_dated_payment(final, obligations[0])
+        account = final["liquidity"]["position_snapshot"]["accounts"][0]
+        account["account_equity"] = "500"
+        account["positions"][0]["market_price"] = "3"
+    else:
+        reopened = cash_result(migrated_settings, final)
+        assert reopened.remediation_id == first.remediation_id
+        assert reopened.disposition == "REMEDIATION_REQUIRED"
+        final = next_cash_snapshot(final, 20)
+        append_cash_fill(final, "synthetic-reinstatement", -25, corrects="synthetic-reversal")
+    restored = cash_result(migrated_settings, final)
+    assert restored.disposition == "AVAILABLE" and not restored.new_exposure_blocked
+    assert restored.remediation_id is None and restored.restoration_cash_confirmed
+    assert restored.qualified_cash == (200 if proof == "settled-payment" else 400)
+    assert restored.deployable_purchase_cash == (
+        Decimal("5") if proof == "settled-payment" else Decimal("3.90")
+    )
+    assert cash_result(migrated_settings, final) == restored
 
 
 @pytest.mark.parametrize(

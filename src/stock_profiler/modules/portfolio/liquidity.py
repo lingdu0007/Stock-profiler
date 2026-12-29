@@ -1,6 +1,8 @@
 """Cash reserve adjudication over retained authorization and reconciled broker facts."""
 
 import calendar
+from dataclasses import dataclass
+from datetime import datetime
 from decimal import Context, Decimal, localcontext
 from typing import Literal
 
@@ -11,6 +13,7 @@ from stock_profiler.modules.portfolio.contracts import (
     PortfolioAuthorizationOutcome,
     PortfolioContract,
 )
+from stock_profiler.modules.portfolio.ledger_sales import NetSale, effective_sales
 from stock_profiler.modules.portfolio.liquidity_funding import (
     CashTransferRoute,
     MaximumFundingLeg,
@@ -22,6 +25,7 @@ from stock_profiler.modules.position_management.contracts import (
     PositionEvidence,
     PositionReconciliationOutcome,
     PositionSnapshotCommand,
+    ReconciledPositionSnapshot,
 )
 
 
@@ -93,41 +97,16 @@ def assess_liquidity(
 ) -> LiquidityOutcome:
     """Use explicit frozen policy only; unknown facts never become a zero balance."""
     usage = authorization.usage
-    latest = max(
-        (
-            (index, outcome)
-            for index, outcome in enumerate(history)
-            if outcome.disposition != "EVIDENCE_FAILED" or outcome.remediation_id is not None
-        ),
-        key=lambda item: (item[1].position_snapshot.snapshot.cutoff_at, item[0]),
-        default=None,
-    )
-    prior = latest[1] if latest is not None else None
-    cash_progress = (
-        _last_cash_assessment(history, prior.remediation_id)
-        if prior is not None and prior.remediation_id is not None
-        else None
-    )
-    history_scope_incomplete = (
-        prior is not None
-        and prior.remediation_id is not None
-        and (
-            cash_progress is None
-            or not {
-                cash.account_id for cash in cash_progress.position_snapshot.snapshot.cash_states
-            }.issubset(command.position_snapshot.account_ids)
-        )
-    )
+    recovery = _last_restoration(history)
+    prior = recovery.latest if recovery is not None else None
+    history_scope_incomplete = prior is not None and not {
+        cash.account_id for cash in prior.position_snapshot.snapshot.cash_states
+    }.issubset(command.position_snapshot.account_ids)
     if history_scope_incomplete:
         prior = None
     prior_remediation_id = prior.remediation_id if prior is not None else None
-    retained_shortfall = (
-        prior.remediation_shortfall
-        if prior is not None and prior.remediation_shortfall is not None
-        else prior.retained_remediation_shortfall
-        if prior is not None
-        else None
-    )
+    retained_shortfall = prior.remediation_shortfall if prior and prior_remediation_id else None
+    retained_confirmation = prior is not None and prior.restoration_cash_confirmed
     coverage: tuple[SettledObligationCoverage, ...] = ()
 
     def evidence_failure(reasons: tuple[str, ...]) -> LiquidityOutcome:
@@ -141,11 +120,7 @@ def assess_liquidity(
             remediation_id=prior_remediation_id,
             retained_remediation_shortfall=retained_shortfall,
             settled_coverage=coverage,
-            restoration_cash_confirmed=(
-                cash_progress.restoration_cash_confirmed
-                if cash_progress is not None and not history_scope_incomplete
-                else False
-            ),
+            restoration_cash_confirmed=prior_remediation_id is not None and retained_confirmation,
         )
 
     if history_scope_incomplete:
@@ -154,7 +129,18 @@ def assess_liquidity(
         return evidence_failure(authorization.reasons)
     proposal = usage.authorization_snapshot.proposal
     snapshot = position.snapshot
+    reconciled = (
+        set(proposal.snapshot.selected_account_ids)
+        == {cash.account_id for cash in snapshot.cash_states}
+        and position.disposition == "RECONCILED"
+    )
+    sale_progress = False
     with localcontext(Context(prec=38)):
+        # A verified reversal invalidates a discharge even when costs are still unknown.
+        if recovery is not None and reconciled:
+            retained_confirmation, sale_progress = recovery.recheck(snapshot)
+            if not retained_confirmation:
+                prior_remediation_id = recovery.baseline.remediation_id
         outstanding, coverage = _outstanding_obligations(
             usage.unfinished_cash_obligations, command, history
         )
@@ -164,12 +150,7 @@ def assess_liquidity(
         snapshot.cutoff_at, require_current_completeness=True
     ):
         return evidence_failure(("LIQUIDITY_COST_EVIDENCE_FAILED",))
-    if (
-        set(proposal.snapshot.selected_account_ids)
-        != {cash.account_id for cash in snapshot.cash_states}
-        or position.disposition != "RECONCILED"
-        or snapshot.total_account_equity is None
-    ):
+    if not reconciled or snapshot.total_account_equity is None:
         return evidence_failure(("LIQUIDITY_POSITION_EVIDENCE_FAILED",))
     with localcontext(Context(prec=38)):
         equity = snapshot.total_account_equity - command.expected_liquidation_fees
@@ -216,7 +197,16 @@ def assess_liquidity(
         cash_restoration_confirmed = (
             prior_remediation_id is not None
             and restoration == 0
-            and _restoration_confirmed(prior_remediation_id, position, qualified, coverage, history)
+            and recovery is not None
+            and (
+                retained_confirmation
+                or recovery.new_payment(coverage)
+                or (
+                    sale_progress
+                    and recovery.baseline.qualified_cash is not None
+                    and qualified > recovery.baseline.qualified_cash
+                )
+            )
         )
         remediation_active = restoration > 0 or (
             prior_remediation_id is not None
@@ -288,53 +278,60 @@ def assess_liquidity(
         )
 
 
-def _last_cash_assessment(
-    history: tuple[LiquidityOutcome, ...],
-    remediation_id: str,
-) -> LiquidityOutcome | None:
-    latest = max(
-        (
-            (index, item)
-            for index, item in enumerate(history)
-            if item.remediation_id == remediation_id and item.qualified_cash is not None
-        ),
-        key=lambda pair: (pair[1].position_snapshot.snapshot.cutoff_at, pair[0]),
-        default=None,
-    )
-    return latest[1] if latest is not None else None
+@dataclass(frozen=True)
+class _Restoration:
+    triggered_at: datetime
+    baseline: LiquidityOutcome
+    latest: LiquidityOutcome
+
+    def new_payment(self, coverage: tuple[SettledObligationCoverage, ...]) -> bool:
+        receipts = {item.receipt_id for item in self.baseline.settled_coverage}
+        return any(item.receipt_id not in receipts for item in coverage)
+
+    def recheck(self, snapshot: ReconciledPositionSnapshot) -> tuple[bool, bool]:
+        """Return whether prior proof survives and whether net sale proceeds advanced."""
+        baseline = self.baseline
+        previous = effective_sales(baseline.position_snapshot.snapshot, after=self.triggered_at)
+
+        def sales_since_baseline(
+            facts: ReconciledPositionSnapshot,
+        ) -> dict[tuple[str, str], NetSale]:
+            return {
+                key: sale
+                for key, sale in effective_sales(facts, after=self.triggered_at).items()
+                if sale.proceeds > 0
+                and (key not in previous or sale.proceeds > previous[key].proceeds)
+            }
+
+        current = sales_since_baseline(snapshot)
+        if not self.latest.restoration_cash_confirmed:
+            return False, bool(current)
+        credited = sales_since_baseline(self.latest.position_snapshot.snapshot)
+        intact = all(
+            key in current
+            and current[key].quantity <= sale.quantity
+            and current[key].proceeds >= sale.proceeds
+            for key, sale in credited.items()
+        )
+        prior_proof = bool(credited) or self.new_payment(self.latest.settled_coverage)
+        return intact and prior_proof, bool(current)
 
 
-def _restoration_confirmed(
-    remediation_id: str,
-    position: PositionReconciliationOutcome,
-    qualified_cash: Decimal,
-    coverage: tuple[SettledObligationCoverage, ...],
-    history: tuple[LiquidityOutcome, ...],
-) -> bool:
-    progress = _last_cash_assessment(history, remediation_id)
-    if progress is None or progress.qualified_cash is None:
-        return False
-    if progress.restoration_cash_confirmed:
-        return True
-    previous_receipts = {item.receipt_id for item in progress.settled_coverage}
-    if any(item.receipt_id not in previous_receipts for item in coverage):
-        return True
-    if qualified_cash <= progress.qualified_cash:
-        return False
-    trigger = next(item for item in history if item.remediation_id == remediation_id)
-    original_snapshot = trigger.position_snapshot.snapshot
-    original_entries = {
-        (entry.account_id, entry.entry_id) for entry in original_snapshot.authoritative_ledger
-    }
-    # A price-only target change is not a broker-confirmed cash restoration.
-    return any(
-        entry.entry_type == "FILL"
-        and entry.quantity_delta < 0
-        and entry.cash_delta > 0
-        and entry.occurred_at > original_snapshot.cutoff_at
-        and (entry.account_id, entry.entry_id) not in original_entries
-        for entry in position.snapshot.authoritative_ledger
-    )
+def _last_restoration(history: tuple[LiquidityOutcome, ...]) -> _Restoration | None:
+    """A discharge drops the ID, but its original committed cash evidence remains visible."""
+    recovery: _Restoration | None = None
+    for item in sorted(history, key=lambda row: row.position_snapshot.snapshot.cutoff_at):
+        if item.qualified_cash is None:
+            continue
+        if item.restoration_cash_confirmed:
+            if recovery is not None:
+                recovery = _Restoration(recovery.triggered_at, recovery.baseline, item)
+        elif item.remediation_id is not None:
+            triggered_at = item.position_snapshot.snapshot.cutoff_at
+            if recovery is not None and recovery.baseline.remediation_id == item.remediation_id:
+                triggered_at = recovery.triggered_at
+            recovery = _Restoration(triggered_at, item, item)
+    return recovery
 
 
 def _outstanding_obligations(
