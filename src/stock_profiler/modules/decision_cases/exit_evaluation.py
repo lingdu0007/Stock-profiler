@@ -1,6 +1,7 @@
 """Host-owned standard exit history at the existing frozen-case boundary."""
 
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import datetime
 
 from stock_profiler.modules.decision_cases.domain import DecisionEventFact, FrozenDecisionCase
@@ -16,30 +17,107 @@ from stock_profiler.modules.evaluation.exit_contracts import (
 from stock_profiler.modules.evaluation.exit_inference import summarize_exit_history
 from stock_profiler.modules.evaluation.exit_paths import evaluate_exit_position
 from stock_profiler.modules.evaluation.service import validate_evidence_revision
-from stock_profiler.modules.portfolio.market_calendar import synthetic_market_calendar
+from stock_profiler.modules.portfolio.market_calendar import (
+    next_market_session_open_after,
+    synthetic_market_calendar,
+)
+
+
+def _in_commit_window(
+    close: datetime, cutoff: datetime, committed: datetime, calendar_version: str
+) -> bool:
+    """The recorded instant must precede the first executable session."""
+    try:
+        opens = next_market_session_open_after(close, calendar_version)
+    except ValueError:
+        return False
+    return close <= cutoff <= committed < opens
+
+
+def validate_exit_forecast_commit(report: ExitEvaluationReport, committed_at: str) -> None:
+    committed = datetime.fromisoformat(committed_at)
+    for item in report.forecast_freezes:
+        if not _in_commit_window(
+            item.forecast.cutoff_at,
+            report.cutoff_at,
+            committed,
+            report.policy.market_calendar_version,
+        ):
+            raise ValueError("EXIT_FORECAST_COMMIT_WINDOW_MISSED")
+
+
+def _record_observed_through(
+    observed_through: dict[str, datetime], report: ExitEvaluationReport
+) -> None:
+    for position in report.positions:
+        observation = position.observation
+        if observation is None:
+            continue
+        identity = position.lifecycle_id
+        through = max(observed_through.get(identity, report.cutoff_at), report.cutoff_at)
+        if observation.sessions:
+            through = max(through, observation.sessions[-1].closed_at)
+        observed_through[identity] = through
+
+
+@dataclass(frozen=True)
+class _ForecastHistory:
+    confirmed: dict[str, tuple[ExitForecast, ...]]
+    timing_gaps: dict[str, tuple[ExitForecast, ...]]
+    observed_through: dict[str, datetime]
 
 
 def committed_exit_forecasts(
-    history: tuple[DecisionEventFact, ...], cutoff: datetime
-) -> dict[str, tuple[ExitForecast, ...]]:
-    retained: dict[str, dict[str, ExitForecast]] = defaultdict(dict)
+    history: tuple[DecisionEventFact, ...], cutoff: datetime, calendar_version: str
+) -> _ForecastHistory:
+    """Check each original freeze against observations already saved in ledger order."""
+    confirmed: dict[str, dict[str, ExitForecast]] = defaultdict(dict)
+    gaps: dict[str, dict[str, ExitForecast]] = defaultdict(dict)
+    observed_through: dict[str, datetime] = {}
+    calendar = synthetic_market_calendar(calendar_version)
     for event in history:
         report = event.result.exit_evaluation
         command = event.case.exit_evaluation
-        if (
-            report is None
-            or command is None
-            or command.operation != "FREEZE"
-            or report.cutoff_at > cutoff
-            or datetime.fromisoformat(event.committed_at) > cutoff
-        ):
+        if report is None or command is None:
             continue
+        if command.operation == "OBSERVE":
+            _record_observed_through(observed_through, report)
+        committed = datetime.fromisoformat(event.committed_at)
+        if committed > cutoff or report.cutoff_at > cutoff:
+            continue
+        if command.operation == "OBSERVE":
+            for position in report.positions:
+                if position.observation is None:
+                    continue
+                identity = position.lifecycle_id
+                for copy in position.observation.forecasts:
+                    if confirmed[identity].get(copy.prediction_id) != copy:
+                        gaps[identity].setdefault(copy.prediction_id, copy)
+            continue
+        if command.operation != "FREEZE":
+            continue
+        session = calendar.session_at_or_before(command.cutoff_at) if calendar else None
         for item in report.forecast_freezes:
-            retained[item.lifecycle_id][item.forecast.prediction_id] = item.forecast
-    return {
-        identity: tuple(sorted(values.values(), key=lambda item: item.cutoff_at))
-        for identity, values in retained.items()
-    }
+            through = observed_through.get(item.lifecycle_id)
+            close = item.forecast.cutoff_at
+            if (
+                session is None
+                or close != session.closed_at
+                or report.cutoff_at != command.cutoff_at
+                or (through is not None and close <= through)
+                or not _in_commit_window(close, command.cutoff_at, committed, calendar_version)
+            ):
+                gaps[item.lifecycle_id][item.forecast.prediction_id] = item.forecast
+            else:
+                confirmed[item.lifecycle_id][item.forecast.prediction_id] = item.forecast
+    return _ForecastHistory(
+        confirmed={
+            identity: tuple(sorted(values.values(), key=lambda forecast: forecast.cutoff_at))
+            for identity, values in confirmed.items()
+        },
+        timing_gaps={identity: tuple(values.values()) for identity, values in gaps.items()},
+        observed_through=observed_through,
+    )
 
 
 def verify_thesis_falsification(
@@ -128,13 +206,16 @@ def assess_exit_evaluation(
     policy = report.policy
     if command.seed != registration.case.exit_evaluation.seed:
         raise ValueError("EXIT_RESAMPLING_SEED_CHANGED")
+    histories = tuple(
+        event
+        for event in history
+        if event.case.exit_evaluation is not None
+        and event.case.exit_evaluation.registration_event_id == command.registration_event_id
+    )
+    frozen_inputs = committed_exit_forecasts(
+        histories, command.cutoff_at, policy.market_calendar_version
+    )
     if command.operation == "EVALUATE":
-        histories = tuple(
-            event
-            for event in history
-            if event.case.exit_evaluation is not None
-            and event.case.exit_evaluation.registration_event_id == command.registration_event_id
-        )
         evaluations = tuple(
             event
             for event in histories
@@ -173,7 +254,6 @@ def assess_exit_evaluation(
             for position in event.result.exit_evaluation.positions
             if position.observation is not None
         }
-        frozen_inputs = committed_exit_forecasts(histories, command.cutoff_at)
         evaluated_positions = tuple(
             evaluate_exit_position(
                 position,
@@ -181,7 +261,8 @@ def assess_exit_evaluation(
                 policy,
                 quantities[identity],
                 command.cutoff_at,
-                frozen_inputs.get(identity, ()),
+                frozen_inputs.confirmed.get(identity, ()),
+                timing_gaps=frozen_inputs.timing_gaps.get(identity, ()),
             )
             for identity, position in entries.items()
         )
@@ -201,7 +282,11 @@ def assess_exit_evaluation(
             else None
         )
         inference = summarize_exit_history(
-            evaluated_positions, policy, seed=command.seed, cutoff=command.cutoff_at
+            evaluated_positions,
+            policy,
+            seed=command.seed,
+            cutoff=command.cutoff_at,
+            timing_gaps=frozen_inputs.timing_gaps,
         )
         return ExitEvaluationReport(
             disposition=inference.disposition,
@@ -230,20 +315,10 @@ def assess_exit_evaluation(
     standard = source.result.standard_outcomes
     if source.case.standard_outcomes.market_calendar_version != policy.market_calendar_version:
         raise ValueError("EXIT_STANDARD_CALENDAR_MISMATCH")
-    frozen_events = tuple(
-        event
-        for event in history
-        if event.case.exit_evaluation
-        and event.case.exit_evaluation.operation == "FREEZE"
-        and event.case.exit_evaluation.registration_event_id == command.registration_event_id
-        and event.case.exit_evaluation.source_standard_event_id == command.source_standard_event_id
-    )
     policy_freezes = tuple(
         event
-        for event in history
-        if event.case.exit_evaluation
-        and event.case.exit_evaluation.operation == "FREEZE"
-        and event.case.exit_evaluation.registration_event_id == command.registration_event_id
+        for event in histories
+        if event.case.exit_evaluation and event.case.exit_evaluation.operation == "FREEZE"
     )
     frozen_predictions = {
         (item.lifecycle_id, item.forecast.prediction_id): item.forecast
@@ -252,6 +327,13 @@ def assess_exit_evaluation(
         for item in event.result.exit_evaluation.forecast_freezes
     }
     if command.operation == "FREEZE":
+        frozen_events = tuple(
+            event
+            for event in policy_freezes
+            if event.case.exit_evaluation
+            and event.case.exit_evaluation.source_standard_event_id
+            == command.source_standard_event_id
+        )
         previous = frozen_events[-1] if frozen_events else None
         if command.previous_event_id != (previous.decision_event_id if previous else None):
             raise ValueError("EXIT_FREEZE_LINEAGE_CONFLICT")
@@ -296,6 +378,9 @@ def assess_exit_evaluation(
                 or forecast.model_version != policy.model_version
             ):
                 raise ValueError("EXIT_FORECAST_FREEZE_CUTOFF_MISMATCH")
+            through = frozen_inputs.observed_through.get(item.lifecycle_id)
+            if through is not None and forecast.cutoff_at <= through:
+                raise ValueError("EXIT_FORECAST_BACKFILL_FORBIDDEN")
             if (item.lifecycle_id, forecast.prediction_id) in frozen_predictions or any(
                 identity == item.lifecycle_id and prior.cutoff_at == forecast.cutoff_at
                 for (identity, _), prior in frozen_predictions.items()
@@ -316,9 +401,8 @@ def assess_exit_evaluation(
         )
     related = tuple(
         event
-        for event in history
+        for event in histories
         if event.case.exit_evaluation
-        and event.case.exit_evaluation.registration_event_id == command.registration_event_id
         and event.case.exit_evaluation.operation == "OBSERVE"
         and event.result.exit_evaluation is not None
         and any(
@@ -331,6 +415,13 @@ def assess_exit_evaluation(
     if command.previous_event_id != (previous.decision_event_id if previous else None):
         raise ValueError("EXIT_REPORT_LINEAGE_CONFLICT")
     previous_report = previous.result.exit_evaluation if previous else None
+    if (
+        previous is not None
+        and previous_report is not None
+        and command.cutoff_at
+        < max(previous_report.cutoff_at, datetime.fromisoformat(previous.committed_at))
+    ):
+        raise ValueError("EXIT_REPORT_CUTOFF_REVERSED")
     retained = (
         {
             position.lifecycle_id: position.observation
@@ -362,8 +453,12 @@ def assess_exit_evaluation(
             raise ValueError("EXIT_OBSERVATION_FOREIGN_LIFECYCLE")
         prior = retained.get(observation.lifecycle_id)
         validate_evidence_revision(observation, prior, evidence_by_id, command.cutoff_at)
+        prior_forecasts = (
+            {forecast.prediction_id: forecast for forecast in prior.forecasts}
+            if prior is not None
+            else {}
+        )
         if prior is not None:
-            prior_forecasts = {forecast.prediction_id: forecast for forecast in prior.forecasts}
             incoming_forecasts = {
                 forecast.prediction_id: forecast for forecast in observation.forecasts
             }
@@ -378,20 +473,19 @@ def assess_exit_evaluation(
                 for forecast in observation.forecasts
             ):
                 raise ValueError("EXIT_FORECAST_BACKFILL_FORBIDDEN")
-        if previous_report and command.cutoff_at < previous_report.cutoff_at:
-            raise ValueError("EXIT_REPORT_CUTOFF_REVERSED")
         for forecast in observation.forecasts:
             key = (observation.lifecycle_id, forecast.prediction_id)
             if key not in frozen_predictions:
+                # Preserve an unchanged archived copy for audit, never as a new freeze.
+                if prior_forecasts.get(forecast.prediction_id) == forecast:
+                    continue
                 raise ValueError("EXIT_FORECAST_NOT_COMMITTED")
             if frozen_predictions[key] != forecast:
                 raise ValueError("EXIT_FROZEN_FORECAST_CHANGED")
         incoming_ids = {forecast.prediction_id for forecast in observation.forecasts}
         if any(
-            identity == observation.lifecycle_id
-            and prior.cutoff_at <= command.cutoff_at
-            and prediction_id not in incoming_ids
-            for (identity, prediction_id), prior in frozen_predictions.items()
+            forecast.prediction_id not in incoming_ids
+            for forecast in frozen_inputs.confirmed.get(observation.lifecycle_id, ())
         ):
             raise ValueError("EXIT_FROZEN_FORECAST_REMOVAL")
         retained[observation.lifecycle_id] = observation
@@ -400,7 +494,6 @@ def assess_exit_evaluation(
         if previous
         else None
     )
-    frozen_inputs = committed_exit_forecasts(policy_freezes, command.cutoff_at)
     return ExitEvaluationReport(
         disposition="OBSERVED",
         policy=policy,
@@ -416,7 +509,8 @@ def assess_exit_evaluation(
                 policy,
                 source.case.standard_outcomes.standard_quantity,
                 command.cutoff_at,
-                frozen_inputs.get(position.lifecycle_id, ()),
+                frozen_inputs.confirmed.get(position.lifecycle_id, ()),
+                timing_gaps=frozen_inputs.timing_gaps.get(position.lifecycle_id, ()),
             )
             for position in positions.values()
         ),

@@ -256,7 +256,9 @@ def test_late_outcome_and_authoritative_correction_append_linked_report_versions
     )
 
 
-def seed_candidate_snapshot(settings: Settings) -> str:
+def seed_candidate_snapshot(
+    settings: Settings, *, candidate_indices: tuple[int, ...] = (0,)
+) -> str:
     """Load independent original D0 fixture facts behind the persistence adapter."""
     import json
     from copy import deepcopy
@@ -323,7 +325,7 @@ def seed_candidate_snapshot(settings: Settings) -> str:
                 "security_id": f"synthetic-security-{index:02}",
                 "research_id": f"synthetic-evaluation-research-{index:02}",
                 "calibrated_probability": "0.85" if index != 1 else "0.25",
-                "candidate": index == 0,
+                "candidate": index in candidate_indices,
                 "risk_status": "ACCEPTED" if index != 2 else "REJECTED",
             }
         )

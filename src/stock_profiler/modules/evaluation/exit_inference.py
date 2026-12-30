@@ -1,6 +1,6 @@
 """Conjunctive historical gates with shared complete-month lifecycle resampling."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Context, Decimal, localcontext
@@ -16,6 +16,7 @@ from stock_profiler.modules.candidate_selection.calibrated_candidates import (
 )
 from stock_profiler.modules.evaluation.exit_contracts import (
     ExitDecisionLabel,
+    ExitForecast,
     ExitGate,
     ExitInference,
     ExitPolicy,
@@ -253,16 +254,28 @@ def _watermark(
 
 
 def summarize_exit_history(
-    positions: tuple[ExitPositionResult, ...], policy: ExitPolicy, *, seed: int, cutoff: datetime
+    positions: tuple[ExitPositionResult, ...],
+    policy: ExitPolicy,
+    *,
+    seed: int,
+    cutoff: datetime,
+    timing_gaps: Mapping[str, tuple[ExitForecast, ...]] | None = None,
 ) -> ExitInference:
     if len({item.lifecycle_id for item in positions}) != len(positions):
         raise ValueError("EXIT_DUPLICATE_LIFECYCLE")
     with localcontext(Context(prec=128)):
-        return _summarize_exit_history(positions, policy, seed=seed, cutoff=cutoff)
+        return _summarize_exit_history(
+            positions, policy, seed=seed, cutoff=cutoff, timing_gaps=timing_gaps or {}
+        )
 
 
 def _summarize_exit_history(
-    positions: tuple[ExitPositionResult, ...], policy: ExitPolicy, *, seed: int, cutoff: datetime
+    positions: tuple[ExitPositionResult, ...],
+    policy: ExitPolicy,
+    *,
+    seed: int,
+    cutoff: datetime,
+    timing_gaps: Mapping[str, tuple[ExitForecast, ...]],
 ) -> ExitInference:
     axis = month_axis(policy)
     axis = tuple(month for month in axis if month <= cutoff.strftime("%Y-%m"))
@@ -395,6 +408,11 @@ def _summarize_exit_history(
         gap_state = position.decisions[0].state if position.decisions else None
         if position.state == "UNAVAILABLE":
             record_missing(f"EXIT_PATH_MISSING:{position.lifecycle_id}")
+        for excluded in timing_gaps.get(position.lifecycle_id, ()):
+            gap_state = excluded.state
+            record_missing(
+                f"FORECAST_TIMING_UNPROVEN:{position.lifecycle_id}:{excluded.prediction_id}"
+            )
         for decision in position.decisions:
             gap_state = decision.state
             if not decision.forecast.data_complete:
