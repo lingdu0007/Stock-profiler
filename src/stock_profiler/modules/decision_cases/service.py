@@ -70,7 +70,10 @@ from stock_profiler.modules.decision_cases.domain import (
     research_member_run_id,
 )
 from stock_profiler.modules.decision_cases.execution_plans import adjudicate_execution_plan
-from stock_profiler.modules.decision_cases.exit_evaluation import assess_exit_evaluation
+from stock_profiler.modules.decision_cases.exit_evaluation import (
+    assess_exit_evaluation,
+    validate_exit_forecast_commit,
+)
 from stock_profiler.modules.decision_cases.frozen_case import load_frozen_correction_payload
 from stock_profiler.modules.decision_cases.historical_probability import (
     InvalidHistoricalProbabilityRequest,
@@ -3990,6 +3993,8 @@ def _commit_framework_result(
         )
     assert framework.output is not None
     commit_observed_at = ledger.observed_at()
+    if result.exit_evaluation is not None and result.exit_evaluation.forecast_freezes:
+        validate_exit_forecast_commit(result.exit_evaluation, commit_observed_at)
     if execution_case.candidate_allocation is not None:
         assert result.candidate_allocation is not None
         final_allocation = finalize_candidate_allocation(

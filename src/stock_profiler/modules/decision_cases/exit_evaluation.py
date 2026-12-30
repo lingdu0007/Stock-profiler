@@ -16,7 +16,20 @@ from stock_profiler.modules.evaluation.exit_contracts import (
 from stock_profiler.modules.evaluation.exit_inference import summarize_exit_history
 from stock_profiler.modules.evaluation.exit_paths import evaluate_exit_position
 from stock_profiler.modules.evaluation.service import validate_evidence_revision
-from stock_profiler.modules.portfolio.market_calendar import synthetic_market_calendar
+from stock_profiler.modules.portfolio.market_calendar import (
+    next_market_session_open_after,
+    synthetic_market_calendar,
+)
+
+
+def validate_exit_forecast_commit(report: ExitEvaluationReport, committed_at: str) -> None:
+    """Freeze after the signal close and before its first executable session."""
+    committed = datetime.fromisoformat(committed_at)
+    for item in report.forecast_freezes:
+        close = item.forecast.cutoff_at
+        opens = next_market_session_open_after(close, report.policy.market_calendar_version)
+        if not close <= report.cutoff_at <= committed < opens:
+            raise ValueError("EXIT_FORECAST_COMMIT_WINDOW_MISSED")
 
 
 def committed_exit_forecasts(
@@ -331,6 +344,13 @@ def assess_exit_evaluation(
     if command.previous_event_id != (previous.decision_event_id if previous else None):
         raise ValueError("EXIT_REPORT_LINEAGE_CONFLICT")
     previous_report = previous.result.exit_evaluation if previous else None
+    if (
+        previous is not None
+        and previous_report is not None
+        and command.cutoff_at
+        < max(previous_report.cutoff_at, datetime.fromisoformat(previous.committed_at))
+    ):
+        raise ValueError("EXIT_REPORT_CUTOFF_REVERSED")
     retained = (
         {
             position.lifecycle_id: position.observation
@@ -378,8 +398,6 @@ def assess_exit_evaluation(
                 for forecast in observation.forecasts
             ):
                 raise ValueError("EXIT_FORECAST_BACKFILL_FORBIDDEN")
-        if previous_report and command.cutoff_at < previous_report.cutoff_at:
-            raise ValueError("EXIT_REPORT_CUTOFF_REVERSED")
         for forecast in observation.forecasts:
             key = (observation.lifecycle_id, forecast.prediction_id)
             if key not in frozen_predictions:
