@@ -1121,6 +1121,7 @@ def test_legacy_unproven_freeze_mirrored_in_observation_is_a_gap_only_for_its_li
     migrated_settings: Settings,
     archive: str,
 ) -> None:
+    from copy import deepcopy
     from datetime import datetime
     from decimal import Decimal
 
@@ -1223,6 +1224,56 @@ def test_legacy_unproven_freeze_mirrored_in_observation_is_a_gap_only_for_its_li
     for target in ("overall:D20:0.10", "overall:V60"):
         curve = report.inference.diagnostics[target].reliability_curve
         assert sum(bucket.sample_count for bucket in curve) == 1
+
+    correction = exit_observation(late.lifecycle_id, end="2042-11-03T15:00:00Z")
+    correction.update(
+        evidence_id="fictional-extended-and-corrected-path",
+        corrects_evidence_id=paths[1]["evidence_id"],
+        correction_reason="Fictional closing price correction and later sessions.",
+        forecasts=paths[1]["forecasts"],
+    )
+    correction["sessions"][0].update(price="11", vwap="11")
+    revision = exit_request(
+        migrated_settings,
+        registration,
+        standard.event_id,
+        "OBSERVE",
+        "2042-11-03T16:00:00Z",
+        previous=saved.report.event_id,
+        observations=[correction],
+    )
+    now = GovernanceClock(revision["knowledge_cutoff"])
+    updated = run_frozen_decision_case(migrated_settings, revision, clock=now)
+    assert updated.report is not None and updated.report.result.exit_evaluation is not None
+    revised = updated.report.result.exit_evaluation
+    assert revised.report_version == 2 and revised.previous_report_id == saved.report_version_id
+    corrected = next(p for p in revised.positions if p.lifecycle_id == late.lifecycle_id)
+    assert corrected.observation is not None and excluded.observation is not None
+    assert corrected.observation.forecasts == excluded.observation.forecasts
+    assert corrected.observation.sessions[0].price == 11
+    assert len(corrected.observation.sessions) > len(excluded.observation.sessions)
+    assert corrected.decisions == () and corrected.policies["PRIMARY"].trades == ()
+    assert "FORECAST_TIMING_UNPROVEN:fictional-prediction-0" in corrected.missing_reasons
+
+    changed = deepcopy(correction)
+    changed.update(
+        evidence_id="fictional-rewritten-copy",
+        corrects_evidence_id=correction["evidence_id"],
+        validated_at="2042-11-04T15:00:00Z",
+    )
+    changed["forecasts"][0]["value"]["point"] = "0.1"
+    rewrite = exit_request(
+        migrated_settings,
+        registration,
+        standard.event_id,
+        "OBSERVE",
+        "2042-11-04T16:00:00Z",
+        previous=updated.report.event_id,
+        observations=[changed],
+    )
+    now = GovernanceClock(rewrite["knowledge_cutoff"])
+    with pytest.raises(ValueError, match="EXIT_FROZEN_FORECAST_CHANGED"):
+        run_frozen_decision_case(migrated_settings, rewrite, clock=now)
     assert run_frozen_decision_case(migrated_settings, observe, clock=now).report == saved.report
 
 

@@ -453,8 +453,12 @@ def assess_exit_evaluation(
             raise ValueError("EXIT_OBSERVATION_FOREIGN_LIFECYCLE")
         prior = retained.get(observation.lifecycle_id)
         validate_evidence_revision(observation, prior, evidence_by_id, command.cutoff_at)
+        prior_forecasts = (
+            {forecast.prediction_id: forecast for forecast in prior.forecasts}
+            if prior is not None
+            else {}
+        )
         if prior is not None:
-            prior_forecasts = {forecast.prediction_id: forecast for forecast in prior.forecasts}
             incoming_forecasts = {
                 forecast.prediction_id: forecast for forecast in observation.forecasts
             }
@@ -472,6 +476,9 @@ def assess_exit_evaluation(
         for forecast in observation.forecasts:
             key = (observation.lifecycle_id, forecast.prediction_id)
             if key not in frozen_predictions:
+                # Preserve an unchanged archived copy for audit, never as a new freeze.
+                if prior_forecasts.get(forecast.prediction_id) == forecast:
+                    continue
                 raise ValueError("EXIT_FORECAST_NOT_COMMITTED")
             if frozen_predictions[key] != forecast:
                 raise ValueError("EXIT_FROZEN_FORECAST_CHANGED")
