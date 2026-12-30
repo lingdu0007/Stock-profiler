@@ -718,7 +718,7 @@ def freeze_predictions(
     return latest
 
 
-def frozen_entry_fixture(settings: Settings) -> Any:
+def registered_exit_entry(settings: Settings) -> tuple[Any, str, str]:
     registration = register_exit_policy(settings)
     payload = standard_entry_case(settings)
     payload["knowledge_cutoff"] = payload["report_generated_at"] = "2042-07-02T16:00:00Z"
@@ -731,10 +731,96 @@ def frozen_entry_fixture(settings: Settings) -> Any:
     assert source.report is not None and registration.report is not None
     assert source.report.result.standard_outcomes is not None
     identity = source.report.result.standard_outcomes.exit_positions[0].lifecycle_id
-    observation = exit_observation(identity, end="2042-07-02T15:00:00Z")
-    frozen = freeze_predictions(
-        settings, registration.report, source.report.event_id, observation, framework=True
+    return registration.report, source.report.event_id, identity
+
+
+def exit_request(
+    settings: Settings,
+    registration: Any,
+    source: str | None,
+    operation: str,
+    cutoff: str,
+    *,
+    previous: str | None = None,
+    observations: list[dict[str, Any]] | None = None,
+    freezes: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    return exit_case(
+        settings,
+        {
+            "operation": operation,
+            "synthetic": True,
+            "generator_version": "fictional-exit/1",
+            "seed": 3131,
+            "cutoff_at": cutoff,
+            "policy": None,
+            "registration_event_id": registration.event_id,
+            "source_standard_event_id": source,
+            "previous_event_id": previous,
+            "observations": observations or [],
+            "forecast_freezes": freezes or [],
+        },
     )
+
+
+def test_late_first_freeze_cannot_turn_observed_prices_into_a_past_sale(
+    migrated_settings: Settings,
+) -> None:
+    from stock_profiler.adapters.persistence.decision_ledger import DecisionLedger
+
+    registration, source, identity = registered_exit_entry(migrated_settings)
+    prices = exit_observation(identity, end="2042-10-30T15:00:00Z")
+    forecast = prices["forecasts"][0]
+    prices["forecasts"] = []
+    observe = exit_request(
+        migrated_settings,
+        registration,
+        source,
+        "OBSERVE",
+        "2042-10-31T16:00:00Z",
+        observations=[prices],
+    )
+    observed = run_frozen_decision_case(
+        migrated_settings, observe, clock=GovernanceClock(observe["knowledge_cutoff"])
+    )
+    assert observed.report is not None and observed.report.result.exit_evaluation is not None
+    position = observed.report.result.exit_evaluation.positions[0]
+    assert position.observation is not None and len(position.observation.sessions) == 87
+    assert position.decisions == ()
+
+    request = exit_request(
+        migrated_settings,
+        registration,
+        source,
+        "FREEZE",
+        "2042-07-02T16:00:00Z",
+        freezes=[{"lifecycle_id": identity, "forecast": forecast}],
+    )
+    with pytest.raises(ValueError, match="EXIT_FORECAST_(COMMIT_WINDOW|BACKFILL)"):
+        run_frozen_decision_case(
+            migrated_settings, request, clock=GovernanceClock("2042-11-01T16:00:00Z")
+        )
+
+    ledger = DecisionLedger.from_settings(migrated_settings)
+    assert observed.report.access_scope is not None
+    with ledger.serialize_case_execution() as connection:
+        history = ledger.exit_evaluation_history(connection, observed.report.access_scope)
+    assert not any(
+        event.result.exit_evaluation and event.result.exit_evaluation.forecast_freezes
+        for event in history
+    )
+    evidence = evaluate_observed(migrated_settings, observed, cutoff="2042-11-02T16:00:00Z")
+    assert evidence.counts.registered == 1
+    evaluated = evidence.positions[0]
+    assert evaluated.lifecycle_id == identity and evaluated.current_exposure == 1
+    assert evaluated.decisions == () and evaluated.policies["PRIMARY"].trades == ()
+    assert "FORECAST_MISSING:2042-07-02T15:00:00+00:00" in evaluated.missing_reasons
+
+
+def frozen_entry_fixture(settings: Settings) -> Any:
+    registration, source, identity = registered_exit_entry(settings)
+    observation = exit_observation(identity, end="2042-07-02T15:00:00Z")
+    frozen = freeze_predictions(settings, registration, source, observation, framework=True)
     return frozen
 
 
