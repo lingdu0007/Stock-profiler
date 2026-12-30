@@ -992,6 +992,73 @@ def test_observation_revision_cannot_predate_its_saved_predecessor(
     assert run_frozen_decision_case(migrated_settings, original, clock=now).report == first.report
 
 
+@pytest.mark.parametrize("index", [0, 1], ids=["covered-price", "covered-report-cutoff"])
+def test_another_entry_version_cannot_reopen_an_observed_forecast_window(
+    migrated_settings: Settings, index: int
+) -> None:
+    from test_standard_outcomes import successor_case
+
+    from stock_profiler.adapters.persistence.decision_ledger import DecisionLedger
+
+    registration, source, identity = registered_exit_entry(migrated_settings)
+    ledger = DecisionLedger.from_settings(migrated_settings)
+    with ledger.serialize_case_execution() as connection:
+        original = ledger.get_decision_event(source, connection)
+    assert original is not None
+    revised = successor_case(original.case.model_dump(mode="json"), source, "2042-07-02T16:01:00Z")
+    bind_outcome_input(revised)
+    successor = run_frozen_decision_case(
+        migrated_settings, revised, clock=GovernanceClock(revised["knowledge_cutoff"])
+    )
+    assert successor.report is not None and successor.report.result.standard_outcomes is not None
+    assert successor.report.result.standard_outcomes.exit_positions[0].lifecycle_id == identity
+
+    prices = exit_observation(identity, end="2042-07-02T15:00:00Z")
+    prices["forecasts"] = []
+    observe = exit_request(
+        migrated_settings,
+        registration,
+        source,
+        "OBSERVE",
+        "2042-07-09T16:00:00Z",
+        observations=[prices],
+    )
+    observed = run_frozen_decision_case(
+        migrated_settings, observe, clock=GovernanceClock(observe["knowledge_cutoff"])
+    )
+    assert observed.report is not None
+    forecast = exit_observation(identity)["forecasts"][index]
+    forecast["prediction_id"] = "fictional-replacement"
+    backfill = exit_request(
+        migrated_settings,
+        registration,
+        successor.report.event_id,
+        "FREEZE",
+        f"2042-07-0{index + 2}T16:02:00Z",
+        freezes=[{"lifecycle_id": identity, "forecast": forecast}],
+    )
+    # Even a host clock reset cannot undo an observation already in the ledger.
+    with pytest.raises(ValueError, match="EXIT_FORECAST_BACKFILL_FORBIDDEN"):
+        run_frozen_decision_case(
+            migrated_settings, backfill, clock=GovernanceClock(backfill["knowledge_cutoff"])
+        )
+
+    later = exit_observation(identity, end="2042-07-10T15:00:00Z")["forecasts"][-1]
+    forward = exit_request(
+        migrated_settings,
+        registration,
+        successor.report.event_id,
+        "FREEZE",
+        "2042-07-10T16:00:00Z",
+        freezes=[{"lifecycle_id": identity, "forecast": later}],
+    )
+    result = run_frozen_decision_case(
+        migrated_settings, forward, clock=GovernanceClock(forward["knowledge_cutoff"])
+    )
+    assert result.report is not None and result.report.result.exit_evaluation is not None
+    assert result.report.result.exit_evaluation.disposition == "FROZEN"
+
+
 def frozen_entry_fixture(settings: Settings) -> Any:
     registration, source, identity = registered_exit_entry(settings)
     observation = exit_observation(identity, end="2042-07-02T15:00:00Z")
