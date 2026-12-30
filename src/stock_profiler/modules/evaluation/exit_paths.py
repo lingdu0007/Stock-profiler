@@ -57,11 +57,18 @@ def evaluate_exit_position(
     policy: ExitPolicy,
     quantity: Decimal,
     cutoff: datetime,
-    frozen_forecasts: tuple[ExitForecast, ...] = (),
+    frozen_forecasts: tuple[ExitForecast, ...],
+    *,
+    timing_gaps: tuple[ExitForecast, ...] = (),
 ) -> ExitPositionResult:
     with localcontext(Context(prec=128)):
-        result = _evaluate(position, observation, policy, quantity, cutoff, frozen_forecasts)
-        replay = _evaluate(position, observation, policy, quantity, cutoff, frozen_forecasts)
+        missing = tuple(f"FORECAST_TIMING_UNPROVEN:{item.prediction_id}" for item in timing_gaps)
+        result = _evaluate(
+            position, observation, policy, quantity, cutoff, frozen_forecasts, missing
+        )
+        replay = _evaluate(
+            position, observation, policy, quantity, cutoff, frozen_forecasts, missing
+        )
         return result.model_copy(update={"replay_consistent": result == replay})
 
 
@@ -71,7 +78,8 @@ def _evaluate(
     policy: ExitPolicy,
     quantity: Decimal,
     cutoff: datetime,
-    frozen_forecasts: tuple[ExitForecast, ...] = (),
+    frozen_forecasts: tuple[ExitForecast, ...],
+    timing_gaps: tuple[str, ...],
 ) -> ExitPositionResult:
     base = position.model_dump()
     base["initial_quantity"] = quantity
@@ -83,7 +91,7 @@ def _evaluate(
             observation=None,
             policies={},
             decisions=tuple(unlabeled_forecast(forecast, policy) for forecast in frozen_forecasts),
-            missing_reasons=("EXIT_PATH_MISSING",),
+            missing_reasons=("EXIT_PATH_MISSING", *timing_gaps),
         )
     calendar = synthetic_market_calendar(policy.market_calendar_version)
     if calendar is None:
@@ -104,8 +112,8 @@ def _evaluate(
         or rows[-1].closed_at > observation.effective_at
     ):
         raise ValueError("EXIT_PATH_CALENDAR_INCOMPLETE")
-    retained_forecasts = frozen_forecasts or observation.forecasts
-    forecasts = {item.cutoff_at: item for item in retained_forecasts}
+    # The observation is retained for audit, even when no original freeze qualifies.
+    forecasts = {item.cutoff_at: item for item in frozen_forecasts}
     if len({item.cutoff_at for item in observation.forecasts}) != len(observation.forecasts) or len(
         {item.prediction_id for item in observation.forecasts}
     ) != len(observation.forecasts):
@@ -259,7 +267,7 @@ def _evaluate(
             turnover=sum((trade.exposure_sold for trade in trades), Decimal(0)),
         )
     primary = paths["PRIMARY"]
-    missing = tuple(
+    missing = timing_gaps + tuple(
         "FORECAST_MISSING:" + row.closed_at.isoformat()
         for row in policy_rows
         if row.closed_at not in forecasts
@@ -312,7 +320,7 @@ def _evaluate(
         )
     labeled.extend(
         unlabeled_forecast(forecast, policy)
-        for forecast in retained_forecasts
+        for forecast in frozen_forecasts
         if forecast.cutoff_at not in expected_dates
     )
     labeled.sort(key=lambda label: label.cutoff_at)

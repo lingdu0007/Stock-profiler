@@ -14,18 +14,29 @@ attached to that lifecycle; renewal is a separate evaluation and never restores
 sold exposure.
 
 A `REGISTER` commits a complete policy, calendar, model, action, cost and baseline
-version bundle, concrete cost curve, monthly window, targets, confidence and seed before the entry
-window. `FREEZE` commits predictions for the currently completed market session,
-without outcomes. It can also register a forward-only SYSTEM exit thesis, whose
-authoritative propositions share the existing security exit falsification rules.
-`OBSERVE` supplies complete session paths and can only use
-those original committed forecasts. Neither late outcome evidence nor an
-authoritative market correction may change, remove or backfill a forecast.
-`EVALUATE` reads the complete scoped retained entry population without accepting
-a caller-selected cohort. It joins every original frozen prediction, including
-predictions whose market paths have not arrived, so overdue targets cannot
-disappear before a position reaches six-month maturity. New evidence appends a linked report; original saved
-versions and replay remain stable.
+version bundle, concrete cost curve, monthly window, targets, confidence and
+seed before the entry window.
+
+`FREEZE` records a prediction for the latest completed market session. The
+command cutoff must fall between that close and the host's actual commit time.
+The commit must precede the next session open on the registered calendar.
+An observation already recorded for that lifecycle closes the covered sessions
+through its report cutoff, even across revisions of the standard entry.
+`FREEZE` can also register a forward-only SYSTEM exit thesis whose authoritative
+propositions share the existing security exit falsification rules.
+
+`OBSERVE` supplies complete session paths. Every revision, including an empty
+update, must link to the previous observation and have a cutoff at or after
+both its report cutoff and its commit time. Late prices and authoritative
+corrections preserve the original forecasts.
+
+`EVALUATE` reads the complete scoped entry population. It includes timely
+forecasts even when prices have yet to arrive, so overdue targets stay visible
+before six-month maturity. Both operations use the ledger to establish when
+each forecast was frozen. If timing cannot be established, new reports retain
+the lifecycle and flag `FORECAST_TIMING_UNPROVEN`. An archived observation
+copy cannot supply that signal for trades, labels or calibration. Replaying a
+saved identity still returns the original report.
 
 The primary path can only move from full initial exposure to half and then zero.
 A repeated reduction is idempotent; later HOLD decisions do not buy exposure back.
